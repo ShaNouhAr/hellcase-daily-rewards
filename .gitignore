@@ -34,3 +34,6 @@ dist/
 .DS_Store
 Thumbs.db
 
+
+# Copies de sauvegarde locales (avant mise a jour)
+*.bak-*
