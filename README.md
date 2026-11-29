@@ -68,6 +68,19 @@ Le script va automatiquement :
    - Semi-Pro
 3. Afficher les résultats
 
+## 🆕 v4.1 (27/11/2026)
+
+Steam a refait sa page de connexion (classes CSS-modules hashées, QR affiché en
+`<img src="data:image/gif;base64,…">` de 41×41) : les anciens sélecteurs
+(`blob:`, `.qr_code`, `.responsive_login_qrcode`) ne trouvaient plus l'image et
+le script s'arrêtait sur « QR Code introuvable sur la page Steam ».
+
+- Détection du QR : le script liste tous les `<img>` candidats (nouvelle UI
+  2026 + anciennes UI en secours) et décode chacun.
+- Décodage : si `pyzbar` échoue sur l'image native (41×41 trop petite), elle est
+  agrandie ×8 avant un second essai.
+- Le QR retenu en priorité est celui qui pointe vers `https://s.team/q/…`.
+
 ## 🆕 v4.0 (21/10/2026)
 
 Hellcase a changé l'interface des pages caisses le 16/10/2026 : l'ancien script ne

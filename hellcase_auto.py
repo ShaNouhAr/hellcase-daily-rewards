@@ -45,7 +45,7 @@ from selenium.common.exceptions import NoSuchElementException
 import discord_notify
 
 
-VERSION = "4.0"
+VERSION = "4.1"
 BASE_URL = "https://hellcase.com"
 LANG = "fr"
 COOKIES_FILE = "cookies.json"
@@ -213,12 +213,20 @@ def _steam_enable_qr(driver):
     ], timeout=1)
 
 
-def _steam_find_qr_img(driver):
-    """Trouve l'élément <img> du QR Code Steam (nouvelle page de login 2024+)."""
-    wait = WebDriverWait(driver, 15)
-    for by, sel in [
-        # Nouveau Steam Sign In : le QR est un <img src="blob:...">
+def _steam_qr_candidates(driver):
+    """Liste les <img> susceptibles de contenir le QR Steam, toutes UI confondues.
+
+    Sign In 2026 (classes CSS-modules hashées) : le QR est un
+    <img src="data:image/gif;base64,..."> (41x41) sous le libellé
+    « Or sign in with QR ». Les anciennes UI utilisaient blob:/classes
+    qr_code, on garde ces sélecteurs en secours.
+    """
+    selectors = [
+        # Steam Sign In 2026
+        (By.XPATH, "//img[starts-with(@src,'data:image/gif;base64,')]"),
+        # Variantes blob
         (By.CSS_SELECTOR, "img[src^='blob:']"),
+        (By.XPATH, "//img[starts-with(@src,'blob:')]"),
         # Anciennes versions
         (By.XPATH, "//div[contains(@class,'qr_code')]//img"),
         (By.XPATH, "//div[contains(@class,'responsive_login_qrcode')]//img"),
@@ -226,12 +234,27 @@ def _steam_find_qr_img(driver):
         (By.CSS_SELECTOR, ".qr_code img"),
         (By.CSS_SELECTOR, ".responsive_login_qrcode img"),
         (By.XPATH, "//img[contains(@class,'qrcode') or contains(@class,'qr_code')]"),
-    ]:
+    ]
+
+    # Attendre une seule fois l'apparition d'un QR (15 s max au total),
+    # puis collecter tous les candidats sans attendre.
+    wait = WebDriverWait(driver, 15)
+    for by, sel in selectors[:3]:
         try:
-            return wait.until(EC.presence_of_element_located((by, sel)))
+            wait.until(EC.presence_of_element_located((by, sel)))
+            break
         except Exception:
             continue
-    return None
+
+    found = []
+    for by, sel in selectors:
+        try:
+            for el in driver.find_elements(by, sel):
+                if el not in found:
+                    found.append(el)
+        except Exception:
+            continue
+    return found
 
 
 def _decode_qr(img_element):
@@ -248,6 +271,12 @@ def _decode_qr(img_element):
         sys.exit(1)
     img = Image.open(BytesIO(img_element.screenshot_as_png))
     results = decode(img)
+    if not results:
+        # QR natif 41x41 (UI 2026) : trop petit pour pyzbar, on agrandit.
+        big = img.convert("L").resize(
+            (img.size[0] * 8, img.size[1] * 8), Image.NEAREST
+        )
+        results = decode(big)
     return results[0].data.decode() if results else None
 
 
@@ -292,15 +321,23 @@ def steam_qr_auth(driver, cookies_file):
 
     def show_qr():
         nonlocal last_data
-        el = _steam_find_qr_img(driver)
-        if el is None:
+        candidates = _steam_qr_candidates(driver)
+        decodes = []
+        for el in candidates:
+            data = _decode_qr(el)
+            if data:
+                decodes.append(data)
+        # Priorité au vrai QR Steam (les autres <img> ne décodent pas, mais
+        # on reste tolérant si le format d'URL change).
+        data = next((d for d in decodes if 's.team' in d), None) \
+            or (decodes[0] if decodes else None)
+        if not data:
             return False
-        data = _decode_qr(el)
-        if data and data != last_data:
+        if data != last_data:
             last_data = data
             print("\n  📱 Scannez ce QR Code avec l'application Steam Mobile :")
             _print_qr(data)
-        return bool(data)
+        return True
 
     if not show_qr():
         print("  ✗ QR Code introuvable sur la page Steam")
