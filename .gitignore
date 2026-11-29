@@ -37,3 +37,6 @@ Thumbs.db
 
 # Copies de sauvegarde locales (avant mise a jour)
 *.bak-*
+
+# Reglages locaux d'outils (assistants de code)
+.claude/
