@@ -3,14 +3,34 @@
 Hellcase - Ouverture automatique des caisses gratuites quotidiennes.
 - Authentification Steam via QR Code (dans le terminal)
 - Refresh automatique des cookies dès que la session expire
-- Détection dynamique des caisses gratuites disponibles sur le compte
+- Caisses lues sur /fr/dailyfree : état de chaque carte (délai, niveau requis)
+
+v4.0 (2026-10-21) — refonte après la nouvelle interface Hellcase du 16/10 :
+  * bouton d'ouverture dans `_controls_ › _idle_ › button._button_*`
+    (l'ancien conteneur `_open-button_` n'existe plus) ;
+  * délai d'attente affiché par `_cooldown_*` (et non plus `_timer_*`) ;
+  * le lien « Premium » ajouté au menu n'est plus pris pour une restriction ;
+  * garde-fous : uniquement les cartes de /fr/dailyfree (jamais d'autre page),
+    refus de cliquer sur un bouton qui affiche un prix ou une quantité ≠ 1 ;
+  * ouverture vérifiée (la caisse doit repasser en délai d'attente) ;
+  * si une caisse se libère dans moins de 15 min, le run l'attend ;
+  * verrou anti-double exécution, minuteur global, profil Chrome jetable.
+
+Options : --dry-run (aucun clic, aucun fichier écrit), --no-wait,
+          --probe-case <slug> (avec --dry-run : diagnostic d'une page caisse).
 """
 
+import argparse
+import fcntl
 import json
 import os
+import re
+import shutil
+import signal
 import sys
+import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 from urllib.parse import urlparse
 
@@ -25,11 +45,24 @@ from selenium.common.exceptions import NoSuchElementException
 import discord_notify
 
 
+VERSION = "4.0"
 BASE_URL = "https://hellcase.com"
+LANG = "fr"
 COOKIES_FILE = "cookies.json"
 LAST_RUN_JSON = "last_run.json"
+LOCK_FILE = os.path.join(tempfile.gettempdir(), "hellcase_auto.lock")
 
-# Statuts caisse dans last_run.json (compact)
+# Caisses gratuites connues : seulement si /fr/dailyfree ne répond pas. Chaque
+# page caisse est de toute façon revérifiée (garde-fou prix) avant tout clic.
+KNOWN_FREE_SLUGS = ("newbie", "gamer", "semi-pro")
+SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+
+PAGE_TIMEOUT = 30            # attente max qu'une page Nuxt affiche son contenu (s)
+OPEN_VERIFY_TIMEOUT = 40     # attente max de la confirmation d'ouverture (s)
+COOLDOWN_WAIT_MAX = 15 * 60  # une caisse qui se libère dans moins de 15 min est attendue
+RUN_TIMEOUT = 45 * 60        # minuteur global (Chrome bloqué, réseau…)
+
+# Statuts caisse dans last_run.json (compact) — codes lus par le widget Glance
 _CASE_ST_SHORT = {"opened": "o", "skipped": "s", "error": "e"}
 
 
@@ -37,6 +70,42 @@ def write_last_run_json(payload: dict) -> None:
     """Réécrit last_run.json sur une seule ligne (léger)."""
     with open(LAST_RUN_JSON, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+
+
+_COUNTDOWN_RE = re.compile(
+    r"(\d+)\s*(jours?|days?|j|d|heures?|hours?|h|minutes?|min|m|secondes?|seconds?|sec|s)\b", re.I
+)
+
+
+def parse_countdown(text):
+    """« 0jour : 04h : 44min », « 0DAY : 04H : 44MIN », « 22d : 14h : 59m » → secondes."""
+    total, found = 0, False
+    for num, unit in _COUNTDOWN_RE.findall(text or ""):
+        u, n = unit.lower(), int(num)
+        if u[0] in "jd":
+            total += n * 86400
+        elif u[0] == "h":
+            total += n * 3600
+        elif u.startswith("m"):
+            total += n * 60
+        else:
+            total += n
+        found = True
+    return total if found else None
+
+
+def fmt_duration(seconds):
+    seconds = max(0, int(seconds))
+    h, m = divmod(seconds // 60, 60)
+    return f"{h} h {m:02d}" if h else f"{m} min"
+
+
+def _to_float(raw):
+    try:
+        return float(str(raw).replace("\xa0", "").replace(" ", "").replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+
 
 # Mapping des caractères "masqués" de la font Hellcase "Currencies" vers leur
 # vrai symbole. Hellcase obfusque l'icône devise (un caractère ASCII différent
@@ -74,16 +143,6 @@ def hellcase_strip_leading_currency_code(text, currency_symbol):
             if rest and rest[0].isdigit():
                 return rest
     return s
-
-
-# Fallback si la détection automatique échoue
-FALLBACK_CASES = [
-    {'name': 'NEWBIE', 'url': '/fr/open/newbie'},
-    {'name': 'GAMER', 'url': '/fr/open/gamer'},
-    {'name': 'SEMI-PRO', 'url': '/fr/open/semi-pro'},
-    {'name': 'PRO', 'url': '/fr/open/pro'},
-]
-
 
 # =========================================================================
 # Steam QR Authentication
@@ -309,19 +368,90 @@ def steam_qr_auth(driver, cookies_file):
     return False
 
 
+
 # =========================================================================
 # Hellcase Opener
 # =========================================================================
 
+# Lecture du DOM en un seul aller-retour (l'interface Nuxt change de classes
+# CSS-modules à chaque build : on ne s'appuie que sur les préfixes stables).
+_JS_HELPERS = r"""
+const vis = e => { if (!e) return false; const r = e.getBoundingClientRect(); const s = getComputedStyle(e);
+  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
+const txt = e => ((e && (e.innerText || e.textContent)) || '').replace(/\s+/g, ' ').trim();
+"""
+
+SESSION_STATE_JS = _JS_HELPERS + r"""
+const els = [...document.querySelectorAll('header a, header button')].filter(vis);
+const low = e => txt(e).toLowerCase();
+if (els.some(e => /\/profile/.test(e.getAttribute('href') || '')) ||
+    els.some(e => /^(recharger|deposit|dépôt|déposer|top up)$/.test(low(e)))) return 'in';
+if (document.querySelector('a[href*="/auth/steam"]') ||
+    els.some(e => /connexion|se connecter|sign in|log in|login/.test(low(e)))) return 'out';
+return null;
+"""
+
+DAILYFREE_JS = _JS_HELPERS + r"""
+return [...document.querySelectorAll('a[href*="/open/"][class*="_box-"]')].map(a => ({
+  href: a.getAttribute('href') || '',
+  cls: String(a.className || ''),
+  timer: txt(a.querySelector('[class*="_timer_"]')),
+  level: txt(a.querySelector('[class*="_level_"]')),
+  notAvailable: !!a.querySelector('[class*="_notAvailable_"]'),
+}));
+"""
+
+CASE_STATE_JS = _JS_HELPERS + r"""
+const controls = document.querySelector('[class*="_controls_"]');
+const idle = (controls || document).querySelector('[class*="_idle_"]');
+const res = {url: location.href, note: txt(document.querySelector('[class*="_note_"]')).slice(0, 160)};
+if (!idle) { res.state = controls ? 'busy' : 'loading'; return res; }
+const cd = idle.querySelector('[class*="_cooldown_"]');
+if (cd && vis(cd)) { res.state = 'cooldown'; res.text = txt(cd); return res; }
+const btn = [...idle.querySelectorAll('button[class*="_button_"]')]
+  .find(b => vis(b) && !b.closest('[class*="_count_"]'));
+if (!btn) { res.state = 'nobutton'; res.text = txt(idle).slice(0, 120); return res; }
+const count = idle.querySelector('[class*="_count_"]');
+res.state = 'ready';
+res.el = btn;
+res.text = txt(btn);
+res.disabled = !!btn.disabled || btn.getAttribute('aria-disabled') === 'true';
+res.prices = [...btn.querySelectorAll('[class*="_price_"]')].map(txt).filter(Boolean);
+res.priceIcon = !!btn.querySelector('[data-price-icon]');
+res.count = count ? txt(count.querySelector('[class*="_active_"]')) : null;
+return res;
+"""
+
+DROP_JS = _JS_HELPERS + r"""
+const slot = document.querySelector('[class*="_dropSlot_"]');
+if (!slot || !vis(slot)) return null;
+const t = txt(slot);
+if (!t) return null;
+const p = slot.querySelector('[class*="_price_"]');
+return {text: t.slice(0, 160), price: p ? txt(p) : null};
+"""
+
+# Textes qui ne peuvent pas être le bouton d'ouverture d'une caisse gratuite
+_BUTTON_DENY = ("recharg", "deposit", "dépos", "connexion", "login", "sign in", "steam")
+
+
 class HellcaseAutoOpener:
-    def __init__(self, cookies_file=COOKIES_FILE, headless=True):
+    def __init__(self, cookies_file=COOKIES_FILE, headless=True, dry_run=False, wait_cooldown=True):
         self.cookies_file = cookies_file
+        self.dry_run = dry_run
+        self.wait_cooldown = wait_cooldown
         self._cookies_file_existed = os.path.exists(self.cookies_file)
         self._session_valid_at_start = False
         self._cookies_saved_after_run = None
+        self._profile_dir = None
+        self.driver = None
         print("🚀 Initialisation du navigateur...")
-        self._setup_driver(headless)
-        self._ensure_session()
+        try:
+            self._setup_driver(headless)
+            self._ensure_session()
+        except BaseException:
+            self.close()
+            raise
 
     def _session_stats_dict(self):
         """Stats session / cookies pour Discord (résumé court)."""
@@ -338,12 +468,17 @@ class HellcaseAutoOpener:
         discord_sent: bool,
         results=None,
         inventory=None,
+        next_at=None,
+        errors=None,
     ):
         """Écrit last_run.json minimaliste : `status` ok | abort_tty | abort_qr."""
+        if self.dry_run:
+            return
         at = datetime.now().isoformat(timespec="seconds")
         payload = {
             "at": at,
             "status": status,
+            "version": VERSION,
             "login_ok_start": self._session_valid_at_start,
             "cookie_file": self._cookies_file_existed,
             "cookies_saved": self._cookies_saved_after_run,
@@ -354,6 +489,10 @@ class HellcaseAutoOpener:
                 r["name"]: _CASE_ST_SHORT.get(r.get("status"), "?")
                 for r in results
             }
+            if next_at:
+                payload["next_at"] = next_at
+            if errors:
+                payload["error"] = "; ".join(errors)[:300]
             if inventory:
                 curr = inventory.get("currency")
                 payload["balance"] = inventory.get("balance")
@@ -374,14 +513,24 @@ class HellcaseAutoOpener:
         chrome_options = Options()
         if headless:
             chrome_options.add_argument('--headless=new')
-            chrome_options.add_argument('--window-size=1280,900')
+            chrome_options.add_argument('--window-size=1400,1000')
         chrome_options.add_argument('--no-sandbox')
         chrome_options.add_argument('--disable-dev-shm-usage')
+        # Stabilité sur VPS sans GPU (options validées sur zgabi depuis juillet)
+        chrome_options.add_argument('--disable-gpu')
+        chrome_options.add_argument('--disable-software-rasterizer')
+        chrome_options.add_argument('--disable-extensions')
+        chrome_options.add_argument('--disable-background-networking')
+        chrome_options.add_argument('--disable-features=UseOzonePlatform,Vulkan')
         chrome_options.add_argument('--disable-blink-features=AutomationControlled')
         chrome_options.add_argument(
             '--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
             'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
         )
+        # Profil jetable par run : pas de verrou « profile in use » ni d'état
+        # résiduel ; la session vient uniquement de cookies.json.
+        self._profile_dir = tempfile.mkdtemp(prefix="hellcase-chrome-")
+        chrome_options.add_argument(f'--user-data-dir={self._profile_dir}')
 
         for binary in ('/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'):
             if os.path.exists(binary):
@@ -404,9 +553,23 @@ class HellcaseAutoOpener:
         except Exception as e:
             print(f"✗ Chrome introuvable : {e}")
             print("   Installation : sudo apt install chromium chromium-driver")
-            exit(1)
+            self.close()
+            sys.exit(1)
 
+        self.driver.set_page_load_timeout(90)
         self.wait = WebDriverWait(self.driver, 10)
+
+    def close(self):
+        """Ferme Chrome et supprime le profil jetable (idempotent)."""
+        if self.driver is not None:
+            try:
+                self.driver.quit()
+            except Exception:
+                pass
+            self.driver = None
+        if self._profile_dir:
+            shutil.rmtree(self._profile_dir, ignore_errors=True)
+            self._profile_dir = None
 
     def _ensure_session(self):
         """Charge les cookies s'ils sont valides, sinon Steam QR auth."""
@@ -418,11 +581,19 @@ class HellcaseAutoOpener:
                 self._session_valid_at_start = True
                 return
             print("  ⚠ Session expirée — nouvelle authentification Steam requise")
+        else:
+            print(f"  ⚠ '{self.cookies_file}' absent — authentification Steam requise")
+
+        if self.dry_run:
+            print("  ✗ --dry-run : pas d'authentification interactive.")
+            self.close()
+            sys.exit(2)
 
         # Si le script est lancé sans TTY (cron, systemd, etc.), on ne peut pas
         # afficher de QR interactivement. On notifie Discord et on sort proprement.
         if not sys.stdin.isatty():
             print("  ✗ Pas de terminal interactif → impossible d'afficher le QR.")
+            print("    Lancer à la main dans un terminal : sudo python3 hellcase_auto.py")
             sess = self._session_stats_dict()
             discord_sent = False
             try:
@@ -434,8 +605,8 @@ class HellcaseAutoOpener:
             self._write_last_run_compact(
                 status="abort_tty", discord_sent=discord_sent
             )
-            self.driver.quit()
-            exit(2)
+            self.close()
+            sys.exit(2)
 
         if not steam_qr_auth(self.driver, self.cookies_file):
             sess = self._session_stats_dict()
@@ -447,8 +618,9 @@ class HellcaseAutoOpener:
             self._write_last_run_compact(
                 status="abort_qr", discord_sent=discord_sent
             )
-            self.driver.quit()
-            exit(1)
+            self.close()
+            sys.exit(1)
+        self._session_valid_at_start = True
 
     def _load_cookies(self):
         with open(self.cookies_file, 'r') as f:
@@ -475,202 +647,195 @@ class HellcaseAutoOpener:
         self.driver.refresh()
         time.sleep(2)
 
+    def _poll(self, script, accept, timeout=PAGE_TIMEOUT, interval=0.7):
+        """Exécute `script` jusqu'à ce que `accept(résultat)` soit vrai ; renvoie le dernier résultat."""
+        deadline = time.time() + timeout
+        last = None
+        while True:
+            try:
+                last = self.driver.execute_script(script)
+            except Exception:
+                last = None
+            if accept(last) or time.time() >= deadline:
+                return last
+            time.sleep(interval)
+
     def _is_logged_in(self):
         """Vérifie que la session actuelle est authentifiée sur hellcase."""
-        self.driver.get(f"{BASE_URL}/fr")
-        time.sleep(3)
-
-        # Si un bouton de login visible → pas connecté
-        login_prompts = [
-            "//a[contains(@href,'/auth/steam')]",
-            "//*[contains(text(),'Sign in through Steam')]",
-            "//*[contains(text(),'Se connecter via Steam')]",
-        ]
-        for sel in login_prompts:
-            try:
-                if self.driver.find_element(By.XPATH, sel).is_displayed():
-                    return False
-            except NoSuchElementException:
-                continue
-
-        # Indicateurs de session active
-        logged_in = [
-            "//*[contains(@class,'user-balance')]",
-            "//*[contains(@class,'user-avatar')]",
-            "//*[contains(@class,'header-user')]",
-            "//*[contains(@class,'avatar')]",
-            "//*[contains(@class,'userpanel')]",
-        ]
-        for sel in logged_in:
-            try:
-                if self.driver.find_element(By.XPATH, sel).is_displayed():
-                    return True
-            except NoSuchElementException:
-                continue
-
-        # Heuristique finale : page chargée sans prompt de login
+        self.driver.get(f"{BASE_URL}/{LANG}")
+        state = self._poll(SESSION_STATE_JS, lambda s: s in ("in", "out"), timeout=25)
+        if state == "in":
+            return True
+        if state == "out":
+            return False
+        print("  ⚠ État de session indéterminé (page lente ?) — on suppose la session valide")
         return '/login' not in self.driver.current_url
 
-    # ---- Détection dynamique des caisses gratuites ----
+    # ---- Caisses gratuites : liste et état depuis /fr/dailyfree ----
 
-    def _detect_free_cases(self):
-        """Scrape la page des caisses gratuites quotidiennes.
+    def _scan_daily_free(self):
+        """Cartes de /fr/dailyfree : [{name, slug, url, accessible, timer, level}].
 
-        URL principale : /fr/dailyfree (liste les vraies free cases quotidiennes :
-        newbie, gamer, semi-pro, pro, etc., selon le niveau du compte).
+        Uniquement les cartes `a[class*="_box-"]` de cette page : jamais les liens
+        /open/ d'une autre page (le 20/10, l'ancien repli avait ramassé 12 caisses
+        payantes). Renvoie None si la page n'affiche pas ses cartes.
         """
-        for path in ('/fr/dailyfree', '/fr/free-cases', '/fr/free'):
-            try:
-                self.driver.get(BASE_URL + path)
-                time.sleep(4)
-                cases = self._scrape_case_links()
-                if cases:
-                    return cases
-            except Exception:
+        self.driver.get(f"{BASE_URL}/{LANG}/dailyfree")
+        cards = self._poll(DAILYFREE_JS, lambda r: bool(r))
+        if not urlparse(self.driver.current_url).path.rstrip("/").endswith("/dailyfree"):
+            print(f"  ⚠ Redirigé vers {self.driver.current_url} — liste ignorée")
+            return None
+        if not cards:
+            return None
+        cases, seen = [], set()
+        for c in cards:
+            path = urlparse(c.get("href") or "").path
+            slug = path.rstrip("/").split("/open/")[-1]
+            if not SLUG_RE.fullmatch(slug) or slug in seen:
                 continue
-        return FALLBACK_CASES
+            seen.add(slug)
+            cases.append({
+                "name": slug.replace("-", " ").upper(),
+                "slug": slug,
+                "url": f"/{LANG}/open/{slug}",
+                "accessible": "_accessible_" in (c.get("cls") or ""),
+                "timer": c.get("timer") or "",
+                "level": c.get("level") or "",
+            })
+        return cases or None
 
-    def _scrape_case_links(self):
-        """Extrait les liens /open/ de la page courante."""
-        cases = []
-        seen = set()
+    def _case_state(self, url):
+        """Charge une page caisse et attend l'état de la zone d'ouverture."""
+        self.driver.get(BASE_URL + url)
+        return self._poll(
+            CASE_STATE_JS,
+            lambda s: bool(s) and s.get("state") in ("cooldown", "ready"),
+        ) or {"state": "loading"}
+
+    @staticmethod
+    def _button_guard(st):
+        """Raison de refuser le clic, ou None si c'est bien une ouverture gratuite."""
+        text = (st.get("text") or "")
+        low = text.lower()
+        if st.get("disabled"):
+            return f"bouton désactivé (« {text} »)"
+        if any(bad in low for bad in _BUTTON_DENY):
+            return f"bouton inattendu « {text} »"
+        prices = st.get("prices") or []
+        for p in prices:
+            v = _to_float(p)
+            if v is None or v > 0:
+                return f"bouton payant détecté ({p}) — refus de cliquer"
+        if st.get("priceIcon") and not prices:
+            return "bouton avec icône de prix — refus de cliquer"
+        if st.get("count") not in (None, "", "1"):
+            return f"quantité {st.get('count')} sélectionnée — refus de cliquer"
+        return None
+
+    def _click(self, el):
+        self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+        time.sleep(0.5)
         try:
-            links = self.driver.find_elements(By.XPATH, "//a[contains(@href,'/open/')]")
+            el.click()
         except Exception:
-            return []
+            # Bandeau cookies ou animation par-dessus le bouton : clic DOM direct
+            self.driver.execute_script("arguments[0].click();", el)
 
-        for link in links:
+    def _verify_opened(self, url):
+        """Après le clic : relève le drop puis confirme que la caisse est passée en délai."""
+        drop = None
+        deadline = time.time() + OPEN_VERIFY_TIMEOUT
+        while time.time() < deadline:
+            time.sleep(1.5)
             try:
-                href = link.get_attribute('href') or ''
+                d = self.driver.execute_script(DROP_JS)
             except Exception:
-                continue
-            path = urlparse(href).path
-            if not path or '/open/' not in path or path in seen:
-                continue
-            seen.add(path)
-            slug = path.rstrip('/').split('/open/')[-1]
-            if not slug or '/' in slug:
-                continue
-            name = slug.replace('-', ' ').upper()
-            cases.append({'name': name, 'url': path})
-
-        return cases
-
-    # ---- Ouverture d'une caisse ----
-
-    def _cooldown_text(self):
-        """Si la caisse est en cooldown, retourne le texte du timer (ex: '12H : 08MIN').
-
-        Hellcase affiche un div `_timer_*` dans la zone `_open-button_*` quand
-        la caisse a déjà été ouverte aujourd'hui et qu'il faut attendre.
-        """
-        for sel in (
-            "[class*='_open-button_'] [class*='_timer_']",
-            "[class*='_open_'] [class*='_timer_']",
-            "[class*='_timer_']",
-        ):
+                d = None
+            if d:
+                drop = d
             try:
-                el = self.driver.find_element(By.CSS_SELECTOR, sel)
-                if el.is_displayed():
-                    txt = (el.text or "").strip()
-                    if txt:
-                        # Format "0JOUR : 12H : 08MIN" → on le nettoie
-                        return " ".join(txt.split())
-            except NoSuchElementException:
-                continue
-        return None
-
-    def _find_open_button(self):
-        """Retourne le bouton d'ouverture **réel** de la caisse, ou None.
-
-        Hellcase place le bouton d'ouverture dans un conteneur `_open-button_`.
-        Quand la caisse est en cooldown, ce conteneur affiche un timer à la
-        place du bouton — on doit donc vérifier qu'on a bien un bouton et pas
-        un timer.
-        """
-        # Chercher un bouton d'action dans la zone d'ouverture (pas RECHARGER
-        # ni TOUT ACCEPTER qui sont ailleurs sur la page).
-        for sel in (
-            "[class*='_open-button_'] button:not([disabled])",
-            "[class*='_open-button_'] a",
-            "[class*='_open_'] button:not([disabled])",
-        ):
-            try:
-                el = self.driver.find_element(By.CSS_SELECTOR, sel)
-                if el.is_displayed() and el.is_enabled():
-                    txt = (el.text or "").strip().upper()
-                    # Un vrai bouton d'ouverture contient "OUVRIR" / "OPEN"
-                    # (évite par exemple "RECHARGER" qui apparaît si pas de bouton)
-                    if any(kw in txt for kw in ("OUVRIR", "OPEN", "GRATUIT", "FREE")):
-                        return el
-            except NoSuchElementException:
-                continue
-        return None
-
-    def _unavailable_reason(self):
-        """Tente d'identifier pourquoi une caisse n'est pas ouvrable."""
-        cd = self._cooldown_text()
-        if cd:
-            return f"cooldown ({cd})"
-
-        # Abonnement / niveau requis
-        for sel in (
-            "//*[contains(text(),'abonnement')]",
-            "//*[contains(text(),'subscription')]",
-            "//*[contains(text(),'Premium')]",
-            "//*[contains(text(),'niveau')]",
-            "//*[contains(text(),'level')]",
-            "//*[contains(text(),'NIVEAU')]",
-        ):
-            try:
-                el = self.driver.find_element(By.XPATH, sel)
-                if el.is_displayed():
-                    return f"non éligible ({el.text.strip()[:60]})"
-            except NoSuchElementException:
-                continue
-
-        return "indisponible (raison inconnue)"
+                st = self.driver.execute_script(CASE_STATE_JS) or {}
+            except Exception:
+                st = {}
+            if st.get("state") == "cooldown":
+                return True, drop
+            # Animation terminée et drop affiché : on confirme par un rechargement
+            if drop and time.time() > deadline - OPEN_VERIFY_TIMEOUT + 12:
+                break
+        for _ in range(2):
+            st = self._case_state(url)
+            if st.get("state") == "cooldown":
+                return True, drop
+            time.sleep(5)
+        return False, drop
 
     def _open_case(self, case):
-        """Ouvre une caisse et retourne un dict de résultat.
+        """Traite une caisse et retourne un dict de résultat.
 
         Format retourné :
           {"name": str, "status": "opened"|"skipped"|"error",
-           "item": str|None, "price": str|None, "reason": str|None}
+           "item": str|None, "price": str|None, "reason": str|None,
+           "next_at": datetime|None}
         """
-        name = case['name']
+        name = case["name"]
         print(f"\n🎁 {name}")
-        self.driver.get(BASE_URL + case['url'])
-        time.sleep(4)
 
-        # Vérifier d'abord le cooldown (caisse déjà ouverte aujourd'hui)
-        cd = self._cooldown_text()
-        if cd:
-            reason = f"déjà ouverte — prochain run dans {cd}"
-            print(f"  ⏸  {reason}")
-            return {"name": name, "status": "skipped", "item": None,
-                    "price": None, "reason": reason}
+        def result(status, reason=None, item=None, price=None, next_at=None):
+            icon = {"opened": "✓", "skipped": "⏸ ", "error": "✗"}[status]
+            print(f"  {icon} {reason or 'Ouvert'}")
+            return {"name": name, "status": status, "item": item, "price": price,
+                    "reason": reason, "next_at": next_at}
 
-        button = self._find_open_button()
-        if not button:
-            reason = self._unavailable_reason()
-            print(f"  ⏸  {reason}")
-            return {"name": name, "status": "skipped", "item": None,
-                    "price": None, "reason": reason}
+        if not case.get("accessible", True):
+            return result("skipped", f"niveau requis non atteint ({case.get('level') or '?'})")
+
+        st = self._case_state(case["url"])
+
+        if st.get("state") == "cooldown":
+            secs = parse_countdown(st.get("text"))
+            if secs is not None and secs <= COOLDOWN_WAIT_MAX and self.wait_cooldown:
+                print(f"  ⏳ se libère dans {fmt_duration(secs)} — attente dans ce run")
+                time.sleep(secs + 20)
+                st = self._case_state(case["url"])
+            if st.get("state") == "cooldown":
+                secs = parse_countdown(st.get("text"))
+                if secs is None:
+                    return result("skipped", f"déjà ouverte (délai : {st.get('text')})")
+                when = datetime.now() + timedelta(seconds=secs)
+                return result(
+                    "skipped",
+                    f"déjà ouverte — de nouveau disponible vers {when:%H:%M} (dans {fmt_duration(secs)})",
+                    next_at=when,
+                )
+
+        if st.get("state") != "ready":
+            detail = st.get("text") or st.get("note") or st.get("url") or ""
+            return result("error", f"bouton d'ouverture introuvable (état « {st.get('state')} » {detail[:80]})".strip())
+
+        refus = self._button_guard(st)
+        if refus:
+            return result("error", refus)
+
+        if self.dry_run:
+            return result("skipped", f"prête à ouvrir (bouton « {st.get('text')} ») — dry-run, pas de clic")
 
         try:
-            button.click()
+            self._click(st["el"])
         except Exception as e:
-            print(f"  ✗ Erreur au clic : {e}")
-            return {"name": name, "status": "error", "item": None,
-                    "price": None, "reason": str(e)[:120]}
+            return result("error", f"clic impossible : {str(e).splitlines()[0][:100]}")
 
-        # Attendre la fin de l'animation de roulette (~8s)
-        time.sleep(9)
-
-        print("  ✓ Ouvert")
-        return {"name": name, "status": "opened", "item": None,
-                "price": None, "reason": None}
+        ok, drop = self._verify_opened(case["url"])
+        item = price = None
+        if drop:
+            price = drop.get("price")
+            item = drop.get("text")
+            if price and item:
+                item = item.replace(price, "").strip(" ·-") or item
+        if not ok:
+            return result("error", "clic sans effet (la caisse n'est pas passée en délai d'attente)",
+                          item=item, price=price)
+        label = "Ouvert" + (f" — {item}" if item else "") + (f" ({price})" if price else "")
+        return result("opened", label, item=item, price=price)
 
     @staticmethod
     def _parse_price_text(raw, currency_symbol=None):
@@ -720,6 +885,7 @@ class HellcaseAutoOpener:
                   if (n.nodeType === 3) return n.textContent || '';
                   if (n.nodeType !== 1) return '';
                   if (n.classList && n.classList.contains('core-currency-icon')) return '';
+                  if (n.hasAttribute && n.hasAttribute('data-price-icon')) return '';
                   for (const c of n.childNodes) s += walk(c);
                   return s;
                 }
@@ -730,21 +896,19 @@ class HellcaseAutoOpener:
         except Exception:
             return (el.text or "").replace("\n", " ").strip()
 
-    def _sell_all_items_value_str(self, your_section, currency_symbol=None):
+    def _sell_all_items_value_str(self, your_section=None, currency_symbol=None):
         """Montant « vendre tous les articles » : priorité au span ._price_* dans le bouton."""
-        for root in (your_section, self.driver.find_element(By.TAG_NAME, "body")):
+        roots = [your_section] if your_section is not None else []
+        roots.append(self.driver.find_element(By.TAG_NAME, "body"))
+        for root in roots:
             try:
                 for el in root.find_elements(By.CSS_SELECTOR, "button, a, [role='button']"):
                     t_raw = (el.text or "").replace("\xa0", " ").replace("\n", " ")
                     if len(t_raw) > 120:
                         continue
                     lo = t_raw.lower()
-                    bulk_fr = (
-                        "vendre" in lo
-                        and ("tous" in lo or "tout" in lo)
-                        and ("article" in lo or "objet" in lo)
-                    )
-                    bulk_en = "sell" in lo and "all" in lo and "item" in lo
+                    bulk_fr = "vendre" in lo and ("tous" in lo or "tout" in lo)
+                    bulk_en = "sell" in lo and "all" in lo
                     if not (bulk_fr or bulk_en):
                         continue
                     # Ex. <span class="_price_11qqy_12">1.00</span> — montant nu, sans icône devise
@@ -787,27 +951,58 @@ class HellcaseAutoOpener:
                 continue
         return None
 
-    def run(self):
+    def run(self, probe_slug=None):
         print("=" * 60)
-        print("🎮 HELLCASE - Ouverture automatique des caisses gratuites")
+        print(f"🎮 HELLCASE - Ouverture automatique des caisses gratuites (v{VERSION})")
         print("=" * 60)
-        print(f"⏰ {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}")
+        print(f"⏰ {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}" + ("  [DRY-RUN : aucun clic]" if self.dry_run else ""))
 
-        print("\n🔍 Détection des caisses gratuites du compte...")
-        cases = self._detect_free_cases()
-        print(f"  → {len(cases)} caisse(s) détectée(s) : "
-              f"{', '.join(c['name'] for c in cases)}")
+        if probe_slug:
+            if not self.dry_run or not SLUG_RE.fullmatch(probe_slug):
+                print("✗ --probe-case exige --dry-run et un slug valide")
+                return
+            cases = [{"name": probe_slug.replace("-", " ").upper(), "slug": probe_slug,
+                      "url": f"/{LANG}/open/{probe_slug}", "accessible": True}]
+        else:
+            print("\n🔍 Caisses gratuites du compte (/dailyfree)...")
+            cases = self._scan_daily_free()
+            if cases:
+                for c in cases:
+                    etat = ("niveau requis" if not c["accessible"]
+                            else f"délai {c['timer']}" if c["timer"] else "disponible")
+                    print(f"  • {c['name']:<10} {c['level']:<10} {etat}")
+            else:
+                print("  ⚠ Liste illisible — repli sur les caisses connues "
+                      f"({', '.join(KNOWN_FREE_SLUGS)}), chaque page sera revérifiée")
+                cases = [{"name": s.replace("-", " ").upper(), "slug": s,
+                          "url": f"/{LANG}/open/{s}", "accessible": True}
+                         for s in KNOWN_FREE_SLUGS]
 
         results = []
         for case in cases:
-            results.append(self._open_case(case))
+            try:
+                results.append(self._open_case(case))
+            except Exception as e:
+                print(f"  ✗ Erreur inattendue : {e}")
+                results.append({"name": case["name"], "status": "error", "item": None,
+                                "price": None, "reason": f"erreur inattendue : {str(e)[:100]}",
+                                "next_at": None})
             time.sleep(2)
 
         opened = sum(1 for r in results if r["status"] == "opened")
+        errors = [f"{r['name']}: {r['reason']}" for r in results if r["status"] == "error"]
+        waits = [r["next_at"] for r in results if r.get("next_at")]
+        next_at = min(waits).isoformat(timespec="minutes") if waits else None
 
         print("\n" + "=" * 60)
-        print(f"📊 Résultat : {opened}/{len(cases)} caisse(s) ouverte(s)")
+        print(f"📊 Résultat : {opened}/{len(results)} caisse(s) ouverte(s)"
+              + (f", {len(errors)} erreur(s)" if errors else ""))
+        if next_at:
+            print(f"⏭  Prochaine caisse disponible : {min(waits):%d/%m %H:%M}")
         print("=" * 60)
+
+        if probe_slug:
+            return
 
         print("\n📦 Récupération de l'inventaire Hellcase...")
         inventory = self._fetch_inventory_summary()
@@ -826,6 +1021,12 @@ class HellcaseAutoOpener:
             total = (raw_balance or 0) + (raw_items or 0)
             if total > 0 or raw_balance is not None or raw_items is not None:
                 print(f"  💎 Valeur  : {discord_notify._fmt_price(total, currency=curr)}")
+        else:
+            print("  ⚠ Profil illisible (solde et inventaire inconnus)")
+
+        if self.dry_run:
+            print("\n(dry-run : cookies, last_run.json et Discord non modifiés)")
+            return
 
         self._cookies_saved_after_run = self._persist_cookies()
         sess = self._session_stats_dict()
@@ -847,9 +1048,9 @@ class HellcaseAutoOpener:
             discord_sent=discord_sent,
             results=results,
             inventory=inventory,
+            next_at=next_at,
+            errors=errors,
         )
-
-        self.driver.quit()
 
     def _fetch_inventory_summary(self):
         """Scrape le profil : solde + valeur inventaire (bouton reprise « vendre tout »).
@@ -858,89 +1059,104 @@ class HellcaseAutoOpener:
           {"balance": str, "items_value": str, "currency": str|None}
         """
         try:
-            self.driver.get(f"{BASE_URL}/fr/profile")
-            time.sleep(4)
-            # L'inventaire joueur est sur …/profile/{id}/items (pas la racine /profile)
-            try:
-                import re as _re_items_url
-                for link in self.driver.find_elements(
-                    By.CSS_SELECTOR, "a[href*='/profile/'][href*='/items']"
-                ):
-                    href = (link.get_attribute("href") or "").strip()
-                    if _re_items_url.search(r"/profile/\d+/items", href):
-                        self.driver.get(href)
-                        time.sleep(5)
-                        break
-                else:
-                    time.sleep(1)
-            except Exception:
-                time.sleep(1)
+            self.driver.get(f"{BASE_URL}/{LANG}/profile")
+            # L'inventaire joueur est sur …/profile/{id}/items : la page y redirige
+            # d'elle-même (sinon on suit le lien).
+            for _ in range(int(PAGE_TIMEOUT / 0.7)):
+                if re.search(r"/profile/\d+/items", self.driver.current_url):
+                    break
+                links = [
+                    (l.get_attribute("href") or "")
+                    for l in self.driver.find_elements(By.CSS_SELECTOR, "a[href*='/profile/'][href*='/items']")
+                ]
+                link = next((h for h in links if re.search(r"/profile/\d+/items", h)), None)
+                if link:
+                    self.driver.get(link)
+                    break
+                time.sleep(0.7)
         except Exception:
             return None
 
         info = {"balance": None, "items_value": None, "currency": None}
 
-        # Solde — div avec class "_balances_" contient l'icône devise + prix
-        # Format DOM : <div class="_balances_*"><span class="currency-icon">X</span>2.77</div>
-        # Le contenu du span `core-currency-icon` désigne la devise (mapping
-        # propre à la font Hellcase "Currencies" — voir _detect_currency).
-        try:
-            bal = self.driver.find_element(By.CSS_SELECTOR, "[class*='_balances_']")
-            try:
-                icon = bal.find_element(By.CSS_SELECTOR, ".core-currency-icon")
-                code = (icon.text or "").strip()
-                info["currency"] = CURRENCY_MAP.get(code)
-            except NoSuchElementException:
-                pass
-
-            txt = (bal.text or "").strip().replace("\n", " ")
-            if info.get("currency"):
-                txt = hellcase_strip_leading_currency_code(txt, info["currency"])
-            import re as _re
-            nums = _re.findall(r"\d+(?:[.,]\d{1,2})?", txt)
+        # Solde : <div class="_balances_*"><div data-price-icon>2</div><span class="_price_*">0.33</span></div>
+        # Le code devise (police Hellcase « Currencies ») se traduit via CURRENCY_MAP.
+        bal = self._poll(
+            _JS_HELPERS + r"""
+            const b = document.querySelector('[class*="_balances_"]');
+            if (!b) return null;
+            const icon = b.querySelector('[data-price-icon], .core-currency-icon');
+            const p = b.querySelector('[class*="_price_"] span[class*="_price_"], span[class*="_price_"]');
+            return {icon: icon ? txt(icon) : null, price: p ? txt(p) : null, text: txt(b)};
+            """,
+            lambda r: bool(r) and bool(r.get("price") or r.get("text")),
+        )
+        if bal:
+            info["currency"] = CURRENCY_MAP.get((bal.get("icon") or "").strip())
+            raw = bal.get("price")
+            if not raw:
+                txt = bal.get("text") or ""
+                if not info["currency"] and txt:
+                    info["currency"] = CURRENCY_MAP.get(txt.split(maxsplit=1)[0])
+                raw = hellcase_strip_leading_currency_code(txt, info["currency"])
+            nums = re.findall(r"\d+(?:[.,]\d{1,2})?", raw or "")
             if nums:
-                # Le plus gros nombre décimal est le solde ; sinon le dernier nombre
                 with_dec = [n for n in nums if "." in n or "," in n]
                 info["balance"] = (with_dec[-1] if with_dec else nums[-1]).replace(",", ".")
-        except NoSuchElementException:
-            pass
 
         # Valeur inventaire = montant affiché sur « Vendre tous les articles » (reprise bulk).
-        try:
-            your_section = self.driver.find_element(
-                By.XPATH,
-                "//div[contains(@class,'profile-tab-items-new__section')"
-                "   and .//div[contains(@class,'profile-tab-items-new__title')"
-                "              and (normalize-space(.)='Vos objets'"
-                "                   or normalize-space(.)='Your items'"
-                "                   or normalize-space(.)='Ваши вещи'"
-                "                   or normalize-space(.)='Seus itens')]]"
+        your_section = None
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            try:
+                your_section = self.driver.find_element(
+                    By.XPATH,
+                    "//div[contains(@class,'profile-tab-items-new__section')"
+                    "   and .//div[contains(@class,'profile-tab-items-new__title')"
+                    "              and (normalize-space(.)='Vos objets'"
+                    "                   or normalize-space(.)='Your items'"
+                    "                   or normalize-space(.)='Ваши вещи'"
+                    "                   or normalize-space(.)='Seus itens')]]"
+                )
+                break
+            except NoSuchElementException:
+                time.sleep(1)
+
+        if your_section is not None:
+            section_text = (your_section.text or "")
+            empty_markers = ("pas d'objet", "no items", "нет предметов")
+            if any(m in section_text.lower() for m in empty_markers):
+                info["items_value"] = "0.00"
+                return info
+
+        sell_all = None
+        for attempt in range(3):
+            sell_all = self._sell_all_items_value_str(
+                your_section, currency_symbol=info.get("currency")
             )
-        except NoSuchElementException:
-            return info
-
-        section_text = (your_section.text or "")
-        empty_markers = ("pas d'objet", "no items", "нет предметов")
-        if any(m in section_text.lower() for m in empty_markers):
-            return info
-
-        sell_all = self._sell_all_items_value_str(
-            your_section, currency_symbol=info.get("currency")
-        )
+            if sell_all is not None:
+                break
+            if attempt < 2:
+                time.sleep(2)
         if sell_all is not None:
             info["items_value"] = sell_all
 
+        if info["balance"] is None and info["items_value"] is None:
+            return None
         return info
 
     def _persist_cookies(self):
         """Sauvegarde les cookies courants pour garder la session fraîche
         entre les runs (évite de re-scanner un QR tant que Hellcase ne
-        révoque pas la session côté serveur)."""
+        révoque pas la session côté serveur). Écriture atomique."""
         try:
             cookies = self.driver.get_cookies()
             if cookies:
-                with open(self.cookies_file, 'w') as f:
+                tmp = self.cookies_file + ".tmp"
+                with open(tmp, 'w') as f:
                     json.dump(cookies, f, indent=2)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, self.cookies_file)
                 print(f"💾 {len(cookies)} cookies rafraîchis dans '{self.cookies_file}'")
                 return True
         except Exception as e:
@@ -948,8 +1164,47 @@ class HellcaseAutoOpener:
         return False
 
 
+def _on_timeout(signum, frame):
+    raise TimeoutError(f"run interrompu après {RUN_TIMEOUT // 60} min (minuteur global)")
+
+
 def main():
-    HellcaseAutoOpener(COOKIES_FILE).run()
+    parser = argparse.ArgumentParser(description="Ouvre les caisses gratuites quotidiennes Hellcase.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="aucun clic, aucun fichier écrit (cookies, last_run.json), pas de Discord")
+    parser.add_argument("--no-wait", action="store_true",
+                        help="ne pas attendre une caisse qui se libère dans moins de 15 min")
+    parser.add_argument("--probe-case", metavar="SLUG",
+                        help="avec --dry-run : diagnostic d'une seule page caisse (ex. newbie)")
+    parser.add_argument("--headful", action="store_true", help="fenêtre Chrome visible (débogage)")
+    parser.add_argument("--version", action="version", version=f"hellcase_auto {VERSION}")
+    args = parser.parse_args()
+
+    # Chemins relatifs (cookies.json, last_run.json) toujours dans le dossier du script
+    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("⏸ Un autre run hellcase_auto est en cours — abandon.")
+        return
+
+    signal.signal(signal.SIGALRM, _on_timeout)
+    signal.alarm(RUN_TIMEOUT)
+    opener = None
+    try:
+        opener = HellcaseAutoOpener(
+            COOKIES_FILE,
+            headless=not args.headful,
+            dry_run=args.dry_run,
+            wait_cooldown=not args.no_wait,
+        )
+        opener.run(probe_slug=args.probe_case)
+    finally:
+        signal.alarm(0)
+        if opener is not None:
+            opener.close()
 
 
 if __name__ == '__main__':

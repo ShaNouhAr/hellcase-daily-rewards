@@ -68,6 +68,30 @@ Le script va automatiquement :
    - Semi-Pro
 3. Afficher les résultats
 
+## 🆕 v4.0 (21/10/2026)
+
+Hellcase a changé l'interface des pages caisses le 16/10/2026 : l'ancien script ne
+trouvait plus le bouton et classait toutes les caisses « non éligible (Premium) »
+(le mot venait en fait du nouveau lien « Premium » du menu).
+
+- Caisses lues uniquement sur `/fr/dailyfree` (délai restant et niveau requis de
+  chaque carte) ; jamais de lien `/open/` pris sur une autre page.
+- Garde-fou : aucun clic sur un bouton qui affiche un prix ou une quantité ≠ 1.
+- Ouverture vérifiée : la caisse doit repasser en délai d'attente, sinon elle est
+  marquée en erreur (`e` dans `last_run.json`, visible dans Glance).
+- Une caisse qui se libère dans moins de 15 min est attendue pendant le run.
+- `last_run.json` : champs ajoutés `version`, `next_at` (prochaine caisse
+  disponible) et `error`.
+- Verrou anti-double exécution, minuteur global de 45 min, profil Chrome jetable.
+
+Options :
+
+```bash
+python3 hellcase_auto.py --dry-run                       # aucun clic, aucun fichier écrit
+python3 hellcase_auto.py --dry-run --probe-case newbie   # diagnostic d'une page caisse
+python3 hellcase_auto.py --no-wait                       # ne pas attendre une caisse presque disponible
+```
+
 ## 📁 Structure du projet
 
 ```
