@@ -1,247 +1,156 @@
-# 🎮 Hellcase Daily Rewards - Script d'automatisation
+# Hellcase Daily Rewards
 
-Script Python simple et fonctionnel pour automatiser l'ouverture des caisses gratuites quotidiennes sur Hellcase.
+Ouvre automatiquement, une fois par jour, les caisses gratuites d'un compte
+[Hellcase](https://hellcase.com), puis relève le solde et la valeur de l'inventaire.
+Le script pilote un Chromium sans interface (Selenium) et se connecte avec votre
+compte Steam par QR code.
 
-✅ **Script testé et fonctionnel !**
+## Fonctionnement
 
-## 📋 Prérequis
+1. Charge la session enregistrée (`cookies.json`). Si elle est absente ou expirée, affiche un
+   QR code Steam dans le terminal.
+2. Lit les caisses gratuites du compte sur `/fr/dailyfree`, avec, pour chacune, le niveau requis
+   et le délai restant.
+3. Ouvre chaque caisse disponible et vérifie l'ouverture : la caisse doit repasser en délai
+   d'attente. Si une caisse se libère dans moins de 15 minutes, le script l'attend.
+4. Relève le solde et la valeur de l'inventaire. La devise est détectée automatiquement.
+5. Rafraîchit `cookies.json`, écrit un résumé dans `last_run.json` et, si c'est configuré, envoie
+   un rapport sur Discord.
 
-- Python 3.6 ou supérieur
-- Bibliothèque `selenium`
-- Chrome/Chromium et ChromeDriver
+Garde-fous :
+- le script ne clique que sur les cartes de `/fr/dailyfree` ;
+- il refuse tout bouton qui affiche un prix ou une quantité différente de 1 ;
+- un verrou empêche deux exécutions simultanées ;
+- un minuteur global coupe un run bloqué au bout de 45 minutes ;
+- chaque run utilise un profil Chrome jetable.
 
-## 🚀 Installation
+## Prérequis
 
-1. Installez Chrome et ChromeDriver :
+- Linux (testé sous Debian et Ubuntu), Python 3.9 ou plus récent
+- Chromium et chromedriver
+- La bibliothèque système `zbar`, qu'utilise `pyzbar` pour lire le QR code
+- Un compte Hellcase relié à Steam et l'application Steam mobile, pour valider la connexion
+
+## Installation
+
 ```bash
-# Sur Ubuntu/Debian/WSL
-sudo apt update
-sudo apt install chromium chromium-driver
-```
-
-2. Installez la bibliothèque Selenium :
-```bash
-pip install --break-system-packages selenium
-# Ou
+sudo apt install chromium chromium-driver libzbar0 python3-pip
+git clone https://github.com/ShaNouhAr/hellcase-daily-rewards.git
+cd hellcase-daily-rewards
 pip install -r requirements.txt
 ```
 
-3. Récupérez vos cookies Hellcase :
+Sur Debian 12 et les distributions qui protègent le Python système, ajoutez
+`--break-system-packages` à la commande `pip`, ou utilisez un environnement virtuel.
 
-   - Connectez-vous sur https://hellcase.com
-   - Appuyez sur `F12` pour ouvrir les outils de développement
-   - Allez dans l'onglet "Application" (Chrome) ou "Stockage" (Firefox)
-   - Cliquez sur "Cookies" → "https://hellcase.com"
-   - Copiez les cookies suivants et leurs valeurs :
-     - `hellcase_session` (obligatoire)
-     - `XSRF-TOKEN` (obligatoire)
-     - `cf_clearance` (obligatoire)
-     - `_ga` (recommandé)
+## Première connexion
 
-4. Créez le fichier `cookies.json` avec ce format :
-
-   ```json
-   {
-       "hellcase_session": "votre_valeur_ici",
-       "XSRF-TOKEN": "votre_valeur_ici",
-       "cf_clearance": "votre_valeur_ici",
-       "_ga": "votre_valeur_ici",
-       "i18n_lang_code": "fr"
-   }
-   ```
-
-   **⚠️ Important :** Copiez les valeurs EXACTES depuis votre navigateur !
-
-## 🎯 Utilisation
-
-Lancez simplement le script :
+Lancez le script dans un terminal interactif :
 
 ```bash
 python3 hellcase_auto.py
 ```
 
-Le script va automatiquement :
-1. Charger vos cookies depuis `cookies.json`
-2. Ouvrir les 3 caisses gratuites quotidiennes :
-   - Newbie
-   - Gamer
-   - Semi-Pro
-3. Afficher les résultats
+Le QR code de connexion Steam s'affiche dans le terminal. Scannez-le avec l'application Steam
+mobile. La session est enregistrée dans `cookies.json`, puis réutilisée et rafraîchie à chaque
+exécution. Il faudra refaire cette étape seulement le jour où Steam ou Hellcase invalide la
+session.
 
-## 🆕 v4.1 (27/11/2026)
+## Exécution quotidienne
 
-Steam a refait sa page de connexion (classes CSS-modules hashées, QR affiché en
-`<img src="data:image/gif;base64,…">` de 41×41) : les anciens sélecteurs
-(`blob:`, `.qr_code`, `.responsive_login_qrcode`) ne trouvaient plus l'image et
-le script s'arrêtait sur « QR Code introuvable sur la page Steam ».
+Exemple avec cron (`crontab -e`), tous les jours à 9 h :
 
-- Détection du QR : le script liste tous les `<img>` candidats (nouvelle UI
-  2026 + anciennes UI en secours) et décode chacun.
-- Décodage : si `pyzbar` échoue sur l'image native (41×41 trop petite), elle est
-  agrandie ×8 avant un second essai.
-- Le QR retenu en priorité est celui qui pointe vers `https://s.team/q/…`.
-
-## 🆕 v4.0 (21/10/2026)
-
-Hellcase a changé l'interface des pages caisses le 16/10/2026 : l'ancien script ne
-trouvait plus le bouton et classait toutes les caisses « non éligible (Premium) »
-(le mot venait en fait du nouveau lien « Premium » du menu).
-
-- Caisses lues uniquement sur `/fr/dailyfree` (délai restant et niveau requis de
-  chaque carte) ; jamais de lien `/open/` pris sur une autre page.
-- Garde-fou : aucun clic sur un bouton qui affiche un prix ou une quantité ≠ 1.
-- Ouverture vérifiée : la caisse doit repasser en délai d'attente, sinon elle est
-  marquée en erreur (`e` dans `last_run.json`, visible dans Glance).
-- Une caisse qui se libère dans moins de 15 min est attendue pendant le run.
-- `last_run.json` : champs ajoutés `version`, `next_at` (prochaine caisse
-  disponible) et `error`.
-- Verrou anti-double exécution, minuteur global de 45 min, profil Chrome jetable.
-
-Options :
-
-```bash
-python3 hellcase_auto.py --dry-run                       # aucun clic, aucun fichier écrit
-python3 hellcase_auto.py --dry-run --probe-case newbie   # diagnostic d'une page caisse
-python3 hellcase_auto.py --no-wait                       # ne pas attendre une caisse presque disponible
+```cron
+0 9 * * * cd /chemin/vers/hellcase-daily-rewards && /usr/bin/python3 hellcase_auto.py >> /var/log/hellcase_auto.log 2>&1
 ```
 
-## 📁 Structure du projet
+Sous cron, il n'y a pas de terminal pour afficher un QR code. Si la session a expiré, le script
+s'arrête proprement avec le code 2, inscrit `abort_tty` dans `last_run.json` et envoie une alerte
+Discord si elle est configurée. Il suffit alors de relancer le script une fois à la main
+(voir [Première connexion](#première-connexion)).
 
-```
-hellcase-daily-rewards/
-├── hellcase_auto.py        # Script principal (Selenium)
-├── discord_notify.py       # Notifications Discord via webhook
-├── cookies.json            # Vos cookies (auto-généré, ignoré par git)
-├── config.json             # URL webhook Discord (ignoré par git)
-├── config.example.json     # Template de configuration
-├── requirements.txt        # Dépendances Python
-├── .gitignore              # Protège vos cookies & config
-└── README.md               # Ce fichier
-```
+## Options
 
-## 🔔 Notifications Discord
+| Option | Effet |
+|---|---|
+| `--dry-run` | Lit l'état des caisses sans rien ouvrir. N'écrit aucun fichier et n'envoie rien sur Discord. |
+| `--probe-case SLUG` | Avec `--dry-run` : diagnostic détaillé d'une seule caisse (par exemple `newbie`). |
+| `--no-wait` | N'attend pas une caisse qui se libère dans moins de 15 minutes. |
+| `--headful` | Affiche la fenêtre Chrome (débogage). |
+| `--version` | Affiche la version. |
 
-À chaque run, un rapport détaillé peut être envoyé sur Discord via webhook :
-- ✅ statut des caisses (ouvertes / ignorées / erreurs)
-- 🎁 item obtenu + prix pour chaque caisse
-- 💵 solde + valeur totale de l'inventaire Hellcase
-- 🔒 alerte automatique si la session Steam est expirée (cookies invalides)
+## Notifications Discord (facultatif)
 
-### Configuration
+Créez un webhook sur le salon voulu (Modifier le salon → Intégrations → Webhooks), puis
+`config.json` à partir de `config.example.json` :
 
-1. Sur Discord, clic droit sur le salon cible → **Modifier le salon** → **Intégrations** → **Webhooks** → **Nouveau webhook** → copier l'URL.
-
-2. Créer `config.json` (à partir de `config.example.json`) :
-
-   ```json
-   {
-       "discord_webhook_url": "https://discord.com/api/webhooks/XXXXXXXX/YYYYYYYY"
-   }
-   ```
-
-   - `discord_webhook_url` : URL du webhook Discord (alternative : variable d'env `DISCORD_WEBHOOK_URL`, prioritaire).
-   - La devise ($, €, £, R$, zł, lei) est **auto-détectée** depuis la page. En cas de besoin, un override manuel reste possible via la clé optionnelle `"currency_symbol"` dans `config.json` ou la variable d'env `HELLCASE_CURRENCY`.
-
-3. Si la variable n'est pas définie et que `config.json` n'existe pas, les notifications sont simplement ignorées (aucune erreur).
-
-### Exécution automatique quotidienne (cron)
-
-```bash
-crontab -e
+```json
+{
+  "discord_webhook_url": "https://discord.com/api/webhooks/…"
+}
 ```
 
-Ajouter :
+La variable d'environnement `DISCORD_WEBHOOK_URL`, si elle est définie, l'emporte sur le fichier.
+Sans l'une ni l'autre, les notifications sont simplement désactivées.
 
-```
-0 10 * * * cd /home/USER/hellcase-daily-rewards && /usr/bin/python3 hellcase_auto.py >> /var/log/hellcase.log 2>&1
-```
+Le rapport donne :
+- l'état de chaque caisse : ouverte, ignorée ou en erreur ;
+- le solde et la valeur de l'inventaire ;
+- une alerte quand la session doit être renouvelée.
 
-→ tous les jours à 10h, le script ouvre les caisses et envoie le rapport Discord.
+La devise est détectée sur la page. Pour la forcer, utilisez la clé `currency_symbol` de
+`config.json` ou la variable `HELLCASE_CURRENCY`.
 
-**Si les cookies expirent** (session Hellcase invalidée), le script détecte qu'il n'a pas de terminal interactif (cron) et envoie automatiquement une alerte Discord « Session expirée » avec les instructions pour rescanner le QR. Il suffit alors de se connecter en SSH et de lancer manuellement :
+## Fichiers
 
-```bash
-python3 hellcase_auto.py
-```
+| Fichier | Contenu | Versionné |
+|---|---|---|
+| `hellcase_auto.py` | Script principal | oui |
+| `discord_notify.py` | Envoi des rapports Discord | oui |
+| `config.example.json` | Modèle de configuration | oui |
+| `cookies.json` | Session Hellcase et Steam | **non** |
+| `config.json` | Adresse du webhook Discord | **non** |
+| `last_run.json` | Résumé du dernier run | non |
 
-Le QR s'affiche en ASCII dans le terminal, tu le scannes avec l'app Steam Mobile, les cookies sont sauvegardés automatiquement.
+`last_run.json` tient sur une ligne. Il est pensé pour un tableau de bord, Glance par exemple.
+Il contient :
+- l'heure du run et la version ;
+- un statut : `ok`, `abort_tty` (session à renouveler sans terminal) ou `abort_qr` (QR code
+  introuvable) ;
+- l'état de chaque caisse : `o` ouverte, `s` ignorée, `e` erreur ;
+- le solde, la valeur de l'inventaire et la devise.
 
-## ⚙️ Configuration
+## Codes de sortie
 
-### Mode d'affichage
-Par défaut, le script s'exécute en mode "headless" (sans fenêtre visible). Pour voir le navigateur en action :
+| Code | Signification |
+|---|---|
+| 0 | Run terminé, ou abandonné parce qu'un autre run était déjà en cours |
+| 1 | Erreur : dépendance manquante, Chromium introuvable, QR code introuvable, minuteur dépassé |
+| 2 | Session à renouveler alors qu'aucun terminal n'est disponible (cron), ou `--dry-run` sans session valide |
 
-```python
-# Dans hellcase_auto.py, ligne 187 :
-opener = HellcaseAutoOpener('cookies.json', headless=False)
-```
+## Dépannage
 
-### Personnalisation
-Vous pouvez modifier les variables dans `hellcase_auto.py` :
+- **« Unable to obtain driver for chrome »** : installez `chromium` et `chromium-driver`.
+- **« QR Code introuvable sur la page Steam »** : Steam a changé sa page de connexion. Mettez le
+  script à jour (corrigé en v4.1).
+- **« Session expirée » à chaque run sous cron** : relancez le script une fois dans un terminal
+  pour rescanner le QR code.
+- **Une caisse n'est pas ouverte** : elle est en délai d'attente ou demande un niveau supérieur.
+  `python3 hellcase_auto.py --dry-run` affiche l'état de chaque caisse.
+- **Hellcase a changé son interface** : `--dry-run --probe-case <slug>` montre ce que le script
+  voit sur la page de la caisse.
 
-- **Caisses à ouvrir** : Modifiez la liste `self.free_cases` (lignes 39-43)
-- **Délais** : Ajustez les `time.sleep()` pour changer les temps d'attente
+## Sécurité
 
-## 🔒 Sécurité
+`cookies.json` donne accès à votre compte Hellcase : ne le partagez pas. Il est exclu du dépôt
+par `.gitignore`, comme `config.json`. Si vous pensez qu'il a fuité, déconnectez les sessions
+depuis Hellcase et Steam, puis refaites la première connexion.
 
-**IMPORTANT :** 
-- Ne partagez JAMAIS votre fichier `cookies.json`
-- Ne committez JAMAIS vos cookies sur Git
-- Les cookies contiennent vos informations de session et permettent d'accéder à votre compte
-- Changez vos mots de passe si vous pensez que vos cookies ont été compromis
+## Avertissement
 
-## ⚠️ Avertissement
+Automatiser des actions sur Hellcase peut être contraire à ses conditions d'utilisation.
+Utilisez ce script à vos risques. Il est fourni tel quel, sans garantie.
 
-- L'automatisation peut être contraire aux conditions d'utilisation de Hellcase
-- Utilisez ce script à vos propres risques
-- Le script est fourni à titre éducatif uniquement
-- Hellcase pourrait bloquer votre compte si vous abusez de l'automatisation
+## Versions
 
-## 🐛 Dépannage
-
-**Erreur "Unable to obtain driver for chrome"**
-```bash
-sudo apt install chromium chromium-driver
-```
-
-**Le script ne trouve pas le fichier cookies.json**
-- Assurez-vous que le fichier existe dans le même répertoire que le script
-- Vérifiez que le fichier est bien nommé `cookies.json` (et non `cookies.json.txt`)
-
-**Erreur "JSON invalide"**
-- Vérifiez la syntaxe de votre fichier JSON (virgules, guillemets)
-- Utilisez un validateur JSON en ligne pour vérifier
-- Les noms de cookies doivent correspondre exactement
-
-**Le bouton d'ouverture n'est pas trouvé**
-- Vos cookies sont peut-être expirés → Reconnectez-vous et récupérez de nouveaux cookies
-- Vous avez peut-être déjà ouvert les caisses aujourd'hui
-- Hellcase a peut-être modifié l'interface du site
-
-**Le script se bloque ou est trop lent**
-- Ajustez les délais `time.sleep()` dans le code
-- Vérifiez votre connexion internet
-- Essayez en mode non-headless pour voir ce qui se passe
-
-## 📝 Notes
-
-- Le script utilise Selenium pour simuler un vrai navigateur
-- Les cookies expirent après un certain temps, vous devrez les renouveler régulièrement
-- Si Hellcase modifie l'interface du site, le script devra être adapté
-- Les délais entre les caisses simulent un comportement humain
-
-## 🚀 Améliorations futures possibles
-
-- Planifier l'exécution automatique quotidienne avec `cron`
-- Ajouter des notifications (email, Discord, etc.)
-- Gérer plusieurs comptes
-- Logger les résultats dans un fichier
-
-## 🤝 Contribution
-
-N'hésitez pas à améliorer ce script et à partager vos modifications !
-
-## 📄 Licence
-
-Ce script est fourni tel quel, sans garantie d'aucune sorte.
-
+Voir [CHANGELOG.md](CHANGELOG.md).
